@@ -1,6 +1,6 @@
 # clean-baileys — reportSpam + sound-sticker fork of @whiskeysockets/baileys 7.0.0-rc14
 
-**Status: PUBLISHED — repo SY3D-ME3R/ITACHI-BAILEYS (public), live on BOT 2 (ITACHI UCHIHA) since 2026-11-25; sound-sticker support added 2026-11-28.**
+**Status: PUBLISHED — repo SY3D-ME3R/ITACHI-BAILEYS (public), live on BOT 2 (ITACHI UCHIHA) since 2026-11-25; sound-sticker support added 2026-11-28; chat_theme branch added 2026-11-28 (kills the theme plugin's once-per-deploy restart).**
 Built 2026-11-24/25 PKT for BOT 2 (ITACHI UCHIHA).
 
 ## What this is

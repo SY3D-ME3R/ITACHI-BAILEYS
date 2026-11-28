@@ -1,0 +1,917 @@
+diff -ru /tmp/rc14-pristine/lib/Socket/business.d.ts lib/Socket/business.d.ts
+--- /tmp/rc14-pristine/lib/Socket/business.d.ts	2026-11-24 18:37:55.334740522 +0000
++++ lib/Socket/business.d.ts	2026-11-24 18:40:08.283081704 +0000
+@@ -142,6 +142,8 @@
+     updateProfileStatus: (status: string) => Promise<void>;
+     updateProfileName: (name: string) => Promise<void>;
+     updateBlockStatus: (jid: string, action: "block" | "unblock") => Promise<void>;
++    /** CLEAN-BAILEYS ADDITION — report a chat as spam (does not block; see lib/Socket/chats.js). */
++    reportSpam: (jid: string, options?: import("../index.js").ReportSpamOptions) => Promise<import("../index.js").ReportSpamResult>;
+     updateDisableLinkPreviewsPrivacy: (isPreviewsDisabled: boolean) => Promise<void>;
+     updateCallPrivacy: (value: import("../index.js").WAPrivacyCallValue) => Promise<void>;
+     updateMessagesPrivacy: (value: import("../index.js").WAPrivacyMessagesValue) => Promise<void>;
+diff -ru /tmp/rc14-pristine/lib/Socket/chats.d.ts lib/Socket/chats.d.ts
+--- /tmp/rc14-pristine/lib/Socket/chats.d.ts	2026-11-24 18:37:55.334797547 +0000
++++ lib/Socket/chats.d.ts	2026-11-24 18:41:00.090962248 +0000
+@@ -1,11 +1,15 @@
+ import { Boom } from '@hapi/boom';
+ import { proto } from '../../WAProto/index.js';
+-import type { BotListInfo, CacheStore, ChatModification, MessageUpsertType, SocketConfig, WABusinessProfile, WAMediaUpload, WAMessage, WAPatchCreate, WAPresence, WAPrivacyCallValue, WAPrivacyGroupAddValue, WAPrivacyMessagesValue, WAPrivacyOnlineValue, WAPrivacyValue, WAReadReceiptsValue } from '../Types/index.js';
++import type { BotListInfo, CacheStore, ChatModification, MessageUpsertType, ReportSpamOptions, ReportSpamResult, SocketConfig, WABusinessProfile, WAMediaUpload, WAMessage, WAPatchCreate, WAPresence, WAPrivacyCallValue, WAPrivacyGroupAddValue, WAPrivacyMessagesValue, WAPrivacyOnlineValue, WAPrivacyValue, WAReadReceiptsValue } from '../Types/index.js';
+ import type { QuickReplyAction } from '../Types/Bussines.js';
+ import type { LabelActionBody } from '../Types/Label.js';
+ import { type BinaryNode } from '../WABinary/index.js';
+ import { USyncQuery } from '../WAUSync/index.js';
+ export declare const buildProfilePictureQueryContent: (type: "preview" | "image", tcTokenContent?: BinaryNode[]) => BinaryNode[];
++/** CLEAN-BAILEYS ADDITION — builds the content node for a spam-report IQ stanza (see lib/Socket/chats.js). */
++export declare const buildSpamReportNode: (jid: string, flow: string, options?: ReportSpamOptions) => BinaryNode;
++/** CLEAN-BAILEYS ADDITION — testable core of reportSpam (query is injected). */
++export declare const reportSpamWithQuery: (query: (node: BinaryNode, timeoutMs?: number) => Promise<any>, jid: string, options?: ReportSpamOptions) => Promise<ReportSpamResult>;
+ export declare const makeChatsSocket: (config: SocketConfig) => {
+     serverProps: {
+         /** AB prop 10518: gate tctoken on 1:1 messages. Default true (safe: avoids 463). */
+@@ -50,6 +54,8 @@
+     updateProfileStatus: (status: string) => Promise<void>;
+     updateProfileName: (name: string) => Promise<void>;
+     updateBlockStatus: (jid: string, action: "block" | "unblock") => Promise<void>;
++    /** CLEAN-BAILEYS ADDITION — report a chat as spam (does not block; see lib/Socket/chats.js). */
++    reportSpam: (jid: string, options?: ReportSpamOptions) => Promise<ReportSpamResult>;
+     updateDisableLinkPreviewsPrivacy: (isPreviewsDisabled: boolean) => Promise<void>;
+     updateCallPrivacy: (value: WAPrivacyCallValue) => Promise<void>;
+     updateMessagesPrivacy: (value: WAPrivacyMessagesValue) => Promise<void>;
+diff -ru /tmp/rc14-pristine/lib/Socket/chats.js lib/Socket/chats.js
+--- /tmp/rc14-pristine/lib/Socket/chats.js	2026-11-24 18:37:55.330719546 +0000
++++ lib/Socket/chats.js	2026-11-24 18:43:59.072633144 +0000
+@@ -2,7 +2,7 @@
+ import { Boom } from '@hapi/boom';
+ import { proto } from '../../WAProto/index.js';
+ import { DEFAULT_CACHE_TTLS, HISTORY_SYNC_PAUSED_TIMEOUT_MS, PROCESSABLE_HISTORY_TYPES } from '../Defaults/index.js';
+-import { ALL_WA_PATCH_NAMES } from '../Types/index.js';
++import { ALL_WA_PATCH_NAMES, SPAM_FLOWS } from '../Types/index.js';
+ import { SyncState } from '../Types/State.js';
+ import { chatModificationToAppPatch, decodePatches, decodeSyncdSnapshot, encodeSyncdPatch, ensureLTHashStateVersion, extractSyncdPatches, generateProfilePicture, getHistoryMsg, isAppStateSyncIrrecoverable, isMissingKeyError, MAX_SYNC_ATTEMPTS, newLTHashState, processSyncAction } from '../Utils/index.js';
+ import { makeMutex } from '../Utils/make-mutex.js';
+@@ -18,6 +18,86 @@
+     }
+     return [picture];
+ };
++/**
++ * Build the content node for a spam-report IQ stanza.
++ * CLEAN-BAILEYS ADDITION — written fresh from rc14's own node conventions
++ * (cf. the blocklist `list`/`item` nodes in fetchBlocklist/updateBlockStatus):
++ * a `list` node carrying the report flow as the `spam_flow` attribute, with
++ * one `item` child per reported JID.
++ *
++ * UNCERTAINTY: the exact child-node shape and the `spam_flow` wire value are
++ * best-effort reconstructions from the public protocol description
++ * (IQ stanza: tag 'iq', xmlns 'spam', to S_WHATSAPP_NET, type 'set') and
++ * have NOT been verified against a live WhatsApp server. Optional fields
++ * (source/subject/isKnownChat) are passed through as list-node attributes
++ * only when the caller provides them. Do not treat a locally-built node as
++ * proof the server accepts it — only a live reportSpam() call proves that.
++ */
++export const buildSpamReportNode = (jid, flow, options = {}) => {
++    const normalizedJid = jidNormalizedUser(jid);
++    const listAttrs = { spam_flow: flow };
++    if (options.source !== undefined) {
++        listAttrs.source = options.source;
++    }
++    if (options.subject !== undefined) {
++        listAttrs.subject = options.subject;
++    }
++    if (options.isKnownChat !== undefined) {
++        listAttrs.isKnownChat = String(options.isKnownChat);
++    }
++    return {
++        tag: 'list',
++        attrs: listAttrs,
++        content: [
++            {
++                tag: 'item',
++                attrs: { jid: normalizedJid }
++            }
++        ]
++    };
++};
++/**
++ * Core spam-report implementation, separated from the socket so it can be
++ * unit-tested with a stubbed `query` (makeSocket() opens a real WebSocket on
++ * construction, so the socket method itself cannot be stubbed in a test).
++ * The socket method `reportSpam` below is a one-line delegate to this.
++ * Throws Boom(400) on invalid input and on server rejection; never returns
++ * a fake success.
++ */
++export const reportSpamWithQuery = async (query, jid, options = {}) => {
++    if (typeof jid !== 'string' || !jid) {
++        throw new Boom('Invalid jid: jid must be a non-empty string', { statusCode: 400 });
++    }
++    // Only an omitted flow falls back to the default; an explicitly passed
++    // null / non-string / empty flow is a caller bug and must throw, not
++    // silently turn into the default.
++    const flow = options.flow === undefined ? SPAM_FLOWS.OverflowMenuReport : options.flow;
++    if (typeof flow !== 'string' || !flow) {
++        throw new Boom('Invalid flow: flow must be a non-empty string', { statusCode: 400 });
++    }
++    const normalizedJid = jidNormalizedUser(jid);
++    const decoded = jidDecode(normalizedJid);
++    if (!normalizedJid || !decoded?.user || !decoded?.server || !(isPnUser(normalizedJid) || isLidUser(normalizedJid) || isHostedPnUser(normalizedJid) || isHostedLidUser(normalizedJid))) {
++        throw new Boom(`Invalid jid: ${jid}`, { statusCode: 400 });
++    }
++    const node = buildSpamReportNode(normalizedJid, flow, options);
++    const result = await query({
++        tag: 'iq',
++        attrs: {
++            xmlns: 'spam',
++            to: S_WHATSAPP_NET,
++            type: 'set'
++        },
++        content: [node]
++    });
++    // query() already throws on an error result (assertNodeErrorFree);
++    // this is belt-and-braces so a rejection can never read as success.
++    const errorNode = getBinaryNodeChild(result, 'error');
++    if (errorNode || result?.attrs?.type === 'error') {
++        throw new Boom('reportSpam was rejected by the server', { statusCode: 400 });
++    }
++    return { jid: normalizedJid, flow, reported: true, node: result };
++};
+ export const makeChatsSocket = (config) => {
+     const { logger, markOnlineOnConnect, fireInitQueries, appStateMacVerification, shouldIgnoreJid, shouldSyncHistoryMessage, getMessage } = config;
+     const sock = makeSocket(config);
+@@ -331,6 +411,18 @@
+             ]
+         });
+     };
++    /**
++     * Report a chat as spam to WhatsApp.
++     * CLEAN-BAILEYS ADDITION — this method does NOT exist in upstream
++     * @whiskeysockets/baileys 7.0.0-rc14. Delegates to reportSpamWithQuery
++     * (exported above, unit-tested with a stubbed query). Sends exactly one
++     * IQ stanza (xmlns 'spam', type 'set') and nothing else; it does NOT
++     * block the contact — call updateBlockStatus(jid, 'block') separately.
++     * HONESTY: the child-node shape and the default flow wire value are
++     * best-effort (see buildSpamReportNode) and UNVERIFIED against a live
++     * server. A live call against a real number is the only proof.
++     */
++    const reportSpam = (jid, options = {}) => reportSpamWithQuery(query, jid, options);
+     const getBusinessProfile = async (jid) => {
+         const results = await query({
+             tag: 'iq',
+@@ -1168,6 +1260,7 @@
+         updateProfileStatus,
+         updateProfileName,
+         updateBlockStatus,
++        reportSpam,
+         updateDisableLinkPreviewsPrivacy,
+         updateCallPrivacy,
+         updateMessagesPrivacy,
+diff -ru /tmp/rc14-pristine/lib/Socket/communities.d.ts lib/Socket/communities.d.ts
+--- /tmp/rc14-pristine/lib/Socket/communities.d.ts	2026-11-24 18:37:55.334867152 +0000
++++ lib/Socket/communities.d.ts	2026-11-24 18:40:08.289534558 +0000
+@@ -197,6 +197,8 @@
+     updateProfileStatus: (status: string) => Promise<void>;
+     updateProfileName: (name: string) => Promise<void>;
+     updateBlockStatus: (jid: string, action: "block" | "unblock") => Promise<void>;
++    /** CLEAN-BAILEYS ADDITION — report a chat as spam (does not block; see lib/Socket/chats.js). */
++    reportSpam: (jid: string, options?: import("../index.js").ReportSpamOptions) => Promise<import("../index.js").ReportSpamResult>;
+     updateDisableLinkPreviewsPrivacy: (isPreviewsDisabled: boolean) => Promise<void>;
+     updateCallPrivacy: (value: import("../Types/index.js").WAPrivacyCallValue) => Promise<void>;
+     updateMessagesPrivacy: (value: import("../Types/index.js").WAPrivacyMessagesValue) => Promise<void>;
+diff -ru /tmp/rc14-pristine/lib/Socket/groups.d.ts lib/Socket/groups.d.ts
+--- /tmp/rc14-pristine/lib/Socket/groups.d.ts	2026-11-24 18:37:55.334931438 +0000
++++ lib/Socket/groups.d.ts	2026-11-24 18:40:08.300773802 +0000
+@@ -84,6 +84,8 @@
+     updateProfileStatus: (status: string) => Promise<void>;
+     updateProfileName: (name: string) => Promise<void>;
+     updateBlockStatus: (jid: string, action: "block" | "unblock") => Promise<void>;
++    /** CLEAN-BAILEYS ADDITION — report a chat as spam (does not block; see lib/Socket/chats.js). */
++    reportSpam: (jid: string, options?: import("../index.js").ReportSpamOptions) => Promise<import("../index.js").ReportSpamResult>;
+     updateDisableLinkPreviewsPrivacy: (isPreviewsDisabled: boolean) => Promise<void>;
+     updateCallPrivacy: (value: import("../Types/index.js").WAPrivacyCallValue) => Promise<void>;
+     updateMessagesPrivacy: (value: import("../Types/index.js").WAPrivacyMessagesValue) => Promise<void>;
+diff -ru /tmp/rc14-pristine/lib/Socket/index.d.ts lib/Socket/index.d.ts
+--- /tmp/rc14-pristine/lib/Socket/index.d.ts	2026-11-24 18:37:55.334995103 +0000
++++ lib/Socket/index.d.ts	2026-11-24 18:40:08.314105642 +0000
+@@ -184,6 +184,8 @@
+     updateProfileStatus: (status: string) => Promise<void>;
+     updateProfileName: (name: string) => Promise<void>;
+     updateBlockStatus: (jid: string, action: "block" | "unblock") => Promise<void>;
++    /** CLEAN-BAILEYS ADDITION — report a chat as spam (does not block; see lib/Socket/chats.js). */
++    reportSpam: (jid: string, options?: import("../index.js").ReportSpamOptions) => Promise<import("../index.js").ReportSpamResult>;
+     updateDisableLinkPreviewsPrivacy: (isPreviewsDisabled: boolean) => Promise<void>;
+     updateCallPrivacy: (value: import("../index.js").WAPrivacyCallValue) => Promise<void>;
+     updateMessagesPrivacy: (value: import("../index.js").WAPrivacyMessagesValue) => Promise<void>;
+diff -ru /tmp/rc14-pristine/lib/Socket/messages-recv.d.ts lib/Socket/messages-recv.d.ts
+--- /tmp/rc14-pristine/lib/Socket/messages-recv.d.ts	2026-11-24 18:37:55.335085138 +0000
++++ lib/Socket/messages-recv.d.ts	2026-11-24 18:40:08.306580735 +0000
+@@ -128,6 +128,8 @@
+     updateProfileStatus: (status: string) => Promise<void>;
+     updateProfileName: (name: string) => Promise<void>;
+     updateBlockStatus: (jid: string, action: "block" | "unblock") => Promise<void>;
++    /** CLEAN-BAILEYS ADDITION — report a chat as spam (does not block; see lib/Socket/chats.js). */
++    reportSpam: (jid: string, options?: import("../index.js").ReportSpamOptions) => Promise<import("../index.js").ReportSpamResult>;
+     updateDisableLinkPreviewsPrivacy: (isPreviewsDisabled: boolean) => Promise<void>;
+     updateCallPrivacy: (value: import("../Types/index.js").WAPrivacyCallValue) => Promise<void>;
+     updateMessagesPrivacy: (value: import("../Types/index.js").WAPrivacyMessagesValue) => Promise<void>;
+diff -ru /tmp/rc14-pristine/lib/Socket/messages-send.d.ts lib/Socket/messages-send.d.ts
+--- /tmp/rc14-pristine/lib/Socket/messages-send.d.ts	2026-11-24 18:37:55.335168053 +0000
++++ lib/Socket/messages-send.d.ts	2026-11-24 18:40:08.306914735 +0000
+@@ -124,6 +124,8 @@
+     updateProfileStatus: (status: string) => Promise<void>;
+     updateProfileName: (name: string) => Promise<void>;
+     updateBlockStatus: (jid: string, action: "block" | "unblock") => Promise<void>;
++    /** CLEAN-BAILEYS ADDITION — report a chat as spam (does not block; see lib/Socket/chats.js). */
++    reportSpam: (jid: string, options?: import("../index.js").ReportSpamOptions) => Promise<import("../index.js").ReportSpamResult>;
+     updateDisableLinkPreviewsPrivacy: (isPreviewsDisabled: boolean) => Promise<void>;
+     updateCallPrivacy: (value: import("../Types/index.js").WAPrivacyCallValue) => Promise<void>;
+     updateMessagesPrivacy: (value: import("../Types/index.js").WAPrivacyMessagesValue) => Promise<void>;
+diff -ru /tmp/rc14-pristine/lib/Socket/newsletter.d.ts lib/Socket/newsletter.d.ts
+--- /tmp/rc14-pristine/lib/Socket/newsletter.d.ts	2026-11-24 18:37:55.335285879 +0000
++++ lib/Socket/newsletter.d.ts	2026-11-24 18:40:08.308821903 +0000
+@@ -94,6 +94,8 @@
+     updateProfileStatus: (status: string) => Promise<void>;
+     updateProfileName: (name: string) => Promise<void>;
+     updateBlockStatus: (jid: string, action: "block" | "unblock") => Promise<void>;
++    /** CLEAN-BAILEYS ADDITION — report a chat as spam (does not block; see lib/Socket/chats.js). */
++    reportSpam: (jid: string, options?: import("../index.js").ReportSpamOptions) => Promise<import("../index.js").ReportSpamResult>;
+     updateDisableLinkPreviewsPrivacy: (isPreviewsDisabled: boolean) => Promise<void>;
+     updateCallPrivacy: (value: import("../index.js").WAPrivacyCallValue) => Promise<void>;
+     updateMessagesPrivacy: (value: import("../index.js").WAPrivacyMessagesValue) => Promise<void>;
+diff -ru /tmp/rc14-pristine/lib/Types/Chat.d.ts lib/Types/Chat.d.ts
+--- /tmp/rc14-pristine/lib/Types/Chat.d.ts	2026-11-24 18:37:55.326646001 +0000
++++ lib/Types/Chat.d.ts	2026-11-24 18:40:08.264856544 +0000
+@@ -16,6 +16,31 @@
+ /** set of statuses visible to other people; see updatePresence() in WhatsAppWeb.Send */
+ export type WAPresence = 'unavailable' | 'available' | 'composing' | 'recording' | 'paused';
+ export declare const ALL_WA_PATCH_NAMES: readonly ["critical_block", "critical_unblock_low", "regular_high", "regular_low", "regular"];
++/**
++ * Flows (entry points) from which a chat can be reported as spam.
++ * CLEAN-BAILEYS ADDITION — see lib/Types/Chat.js for the uncertainty note
++ * on the wire value.
++ */
++export declare const SPAM_FLOWS: Readonly<{
++    OverflowMenuReport: "overflow_menu_report";
++}>;
++/** One of the values of {@link SPAM_FLOWS}. */
++export type SpamFlow = (typeof SPAM_FLOWS)[keyof typeof SPAM_FLOWS];
++/** Options for {@link reportSpam}. Extra fields are passed through as stanza attributes when provided. */
++export type ReportSpamOptions = {
++    /** Report flow; defaults to SPAM_FLOWS.OverflowMenuReport. Any non-empty string is accepted. */
++    flow?: string;
++    source?: string;
++    subject?: string;
++    isKnownChat?: boolean;
++};
++/** Result of a successful {@link reportSpam} call. `node` is the server's IQ result node. */
++export type ReportSpamResult = {
++    jid: string;
++    flow: string;
++    reported: true;
++    node: any;
++};
+ export type WAPatchName = (typeof ALL_WA_PATCH_NAMES)[number];
+ export interface PresenceData {
+     lastKnownPresence: WAPresence;
+diff -ru /tmp/rc14-pristine/lib/Types/Chat.js lib/Types/Chat.js
+--- /tmp/rc14-pristine/lib/Types/Chat.js	2026-11-24 18:37:55.323569010 +0000
++++ lib/Types/Chat.js	2026-11-24 18:40:08.250848211 +0000
+@@ -5,4 +5,20 @@
+     'regular_low',
+     'regular'
+ ];
++/**
++ * Flows (entry points) from which a chat can be reported as spam.
++ * CLEAN-BAILEYS ADDITION — upstream @whiskeysockets/baileys 7.0.0-rc14 has no
++ * spam-report API and no SPAM_FLOWS constant.
++ *
++ * UNCERTAINTY (read before trusting this): the wire value of each flow is
++ * best-effort and UNVERIFIED against a live WhatsApp server. Only the key
++ * name (OverflowMenuReport) comes from the public protocol description; the
++ * snake_case wire value below is our reconstruction. If the server rejects
++ * the stanza, reportSpam() throws instead of pretending success, and the
++ * caller can pass any flow string explicitly via options.flow to override it.
++ */
++export const SPAM_FLOWS = Object.freeze({
++    /** Report from the chat overflow menu (the normal "Report contact" path). */
++    OverflowMenuReport: 'overflow_menu_report'
++});
+ //# sourceMappingURL=Chat.js.map
+\ No newline at end of file
+
+================================================================================
+SOUND-STICKER ADDITION (2026-11-27) — ported from AunuBaileys 2.7.0/2.8.0
+(mechanism only: StickerMessage field 26 + EXIF sound-sha256 + sendSoundSticker).
+WAProto/index.js was HAND-PATCHED (see README-CLEAN-BAILEYS.md): no released
+protobufjs version regenerates byte-identical code to the original generator,
+so the proto file was edited by hand to mirror AunuBaileys' generated output.
+WAProto/index.js.map is therefore stale for index.js (mappings predate the
+hand-patch); it is a debug-only artifact and is left in place.
+================================================================================
+diff -ru /tmp/rc14-pristine/WAProto/WAProto.proto WAProto/WAProto.proto
+--- /tmp/rc14-pristine/WAProto/WAProto.proto	1985-10-26 08:15:00.000000000 +0000
++++ WAProto/WAProto.proto	2026-11-27 18:42:06.911577156 +0000
+@@ -3500,6 +3500,8 @@
+         optional bool isLottie = 21;
+         optional string accessibilityLabel = 22;
+         optional Message.MediaKeyDomain mediaKeyDomain = 23;
++        // ITACHI-BAILEYS (sound sticker): nested audio for a sound sticker (StickerMessage field 26).
++        optional AudioMessage audioMessage = 26;
+     }
+ 
+     message StickerPackMessage {
+diff -ru /tmp/rc14-pristine/WAProto/index.js WAProto/index.js
+--- /tmp/rc14-pristine/WAProto/index.js	1985-10-26 08:15:00.000000000 +0000
++++ WAProto/index.js	2026-11-27 18:46:43.849573982 +0000
+@@ -62624,6 +62624,7 @@
+             StickerMessage.prototype.isLottie = null;
+             StickerMessage.prototype.accessibilityLabel = null;
+             StickerMessage.prototype.mediaKeyDomain = null;
++            StickerMessage.prototype.audioMessage = null;
+ 
+             let $oneOfFields;
+ 
+@@ -62753,6 +62754,12 @@
+                 set: $util.oneOfSetter($oneOfFields)
+             });
+ 
++            // Virtual OneOf for proto3 optional field
++            Object.defineProperty(StickerMessage.prototype, "_audioMessage", {
++                get: $util.oneOfGetter($oneOfFields = ["audioMessage"]),
++                set: $util.oneOfSetter($oneOfFields)
++            });
++
+             StickerMessage.create = function create(properties) {
+                 return new StickerMessage(properties);
+             };
+@@ -62802,6 +62809,8 @@
+                     w.uint32(178).string(m.accessibilityLabel);
+                 if (m.mediaKeyDomain != null && Object.hasOwnProperty.call(m, "mediaKeyDomain"))
+                     w.uint32(184).int32(m.mediaKeyDomain);
++                if (m.audioMessage != null && Object.hasOwnProperty.call(m, "audioMessage"))
++                    $root.proto.Message.AudioMessage.encode(m.audioMessage, w.uint32(210).fork()).ldelim();
+                 return w;
+             };
+ 
+@@ -62898,6 +62907,10 @@
+                             m.mediaKeyDomain = r.int32();
+                             break;
+                         }
++                    case 26: {
++                            m.audioMessage = $root.proto.Message.AudioMessage.decode(r, r.uint32());
++                            break;
++                        }
+                     default:
+                         r.skipType(t & 7);
+                         break;
+@@ -63036,6 +63049,11 @@
+                     m.mediaKeyDomain = 4;
+                     break;
+                 }
++                if (d.audioMessage != null) {
++                    if (typeof d.audioMessage !== "object")
++                        throw TypeError(".proto.Message.StickerMessage.audioMessage: object expected");
++                    m.audioMessage = $root.proto.Message.AudioMessage.fromObject(d.audioMessage);
++                }
+                 return m;
+             };
+ 
+@@ -63157,6 +63175,11 @@
+                     if (o.oneofs)
+                         d._mediaKeyDomain = "mediaKeyDomain";
+                 }
++                if (m.audioMessage != null && m.hasOwnProperty("audioMessage")) {
++                    d.audioMessage = $root.proto.Message.AudioMessage.toObject(m.audioMessage, o);
++                    if (o.oneofs)
++                        d._audioMessage = "audioMessage";
++                }
+                 return d;
+             };
+ 
+diff -ru /tmp/rc14-pristine/WAProto/index.d.ts WAProto/index.d.ts
+--- /tmp/rc14-pristine/WAProto/index.d.ts	1985-10-26 08:15:00.000000000 +0000
++++ WAProto/index.d.ts	2026-11-27 18:47:02.778573765 +0000
+@@ -9008,6 +9008,7 @@
+             isLottie?: (boolean|null);
+             accessibilityLabel?: (string|null);
+             mediaKeyDomain?: (proto.Message.MediaKeyDomain|null);
++            audioMessage?: (proto.Message.IAudioMessage|null);
+         }
+ 
+         class StickerMessage implements IStickerMessage {
+@@ -9033,6 +9034,7 @@
+             public isLottie?: (boolean|null);
+             public accessibilityLabel?: (string|null);
+             public mediaKeyDomain?: (proto.Message.MediaKeyDomain|null);
++            public audioMessage?: (proto.Message.IAudioMessage|null);
+             public static create(properties?: proto.Message.IStickerMessage): proto.Message.StickerMessage;
+             public static encode(m: proto.Message.IStickerMessage, w?: $protobuf.Writer): $protobuf.Writer;
+             public static decode(r: ($protobuf.Reader|Uint8Array), l?: number): proto.Message.StickerMessage;
+diff -ru /tmp/rc14-pristine/lib/Utils/messages.js lib/Utils/messages.js
+--- /tmp/rc14-pristine/lib/Utils/messages.js	1985-10-26 08:15:00.000000000 +0000
++++ lib/Utils/messages.js	2026-11-27 18:49:35.008572020 +0000
+@@ -8,7 +8,7 @@
+ import { isJidGroup, isJidNewsletter, isJidStatusBroadcast, jidNormalizedUser } from '../WABinary/index.js';
+ import { sha256 } from './crypto.js';
+ import { generateMessageIDV2, getKeyAuthor, unixTimestampSeconds } from './generics.js';
+-import { downloadContentFromMessage, encryptedStream, generateThumbnail, getAudioDuration, getAudioWaveform, getRawMediaUploadData } from './messages-media.js';
++import { downloadContentFromMessage, encryptedStream, generateThumbnail, getAudioDuration, getAudioWaveform, getRawMediaUploadData, getStream } from './messages-media.js';
+ import { shouldIncludeReportingToken } from './reporting-utils.js';
+ const MIMETYPE_MAP = {
+     image: 'image/jpeg',
+@@ -270,6 +270,152 @@
+ function hasOptionalProperty(obj, key) {
+     return typeof obj === 'object' && obj !== null && key in obj && obj[key] !== null;
+ }
++// ITACHI-BAILEYS (sound sticker, mechanism ported from AunuBaileys 2.7.0 —
++// nothing else copied): a sound sticker's WebP must carry "sound-sha256"
++// (the SHA-256 of its audio, hex) in its EXIF — the receiving client pairs
++// sticker and sound by that hash. The payload is the WhatsApp sticker EXIF
++// shape: a little-endian TIFF header with a single IFD entry (tag 0x5741,
++// type undefined) whose value is a JSON document, stored in the WebP 'EXIF'
++// chunk.
++const SOUND_STICKER_MAX_STICKER_BYTES = 5 * 1024 * 1024;
++const SOUND_STICKER_MAX_AUDIO_BYTES = 16 * 1024 * 1024;
++const isWebPBuffer = (buffer) => {
++    return (Buffer.isBuffer(buffer) && buffer.length >= 12 &&
++        buffer[0] === 0x52 &&
++        buffer[1] === 0x49 &&
++        buffer[2] === 0x46 &&
++        buffer[3] === 0x46 &&
++        buffer[8] === 0x57 &&
++        buffer[9] === 0x45 &&
++        buffer[10] === 0x42 &&
++        buffer[11] === 0x50);
++};
++const buildSoundSha256Exif = (soundSha256Hex) => {
++    const payload = Buffer.from(JSON.stringify({ 'sound-sha256': soundSha256Hex }), 'utf-8');
++    const exif = Buffer.alloc(26 + payload.length);
++    exif.write('II', 0, 'ascii');
++    exif.writeUInt16LE(0x2a, 2);
++    exif.writeUInt32LE(8, 4); // IFD0 offset
++    exif.writeUInt16LE(1, 8); // one IFD entry
++    exif.writeUInt16LE(0x5741, 10); // tag 'AW'
++    exif.writeUInt16LE(7, 12); // type: undefined (byte blob)
++    exif.writeUInt32LE(payload.length, 14);
++    exif.writeUInt32LE(26, 18); // value offset (right after the IFD)
++    exif.writeUInt32LE(0, 22); // no next IFD
++    payload.copy(exif, 26);
++    return exif;
++};
++// Canvas size of a WebP whose first chunk is 'VP8 ' (lossy) or 'VP8L'
++// (lossless) — needed to synthesise a VP8X header when the file has
++// none (an EXIF chunk is only valid in the extended container).
++const webpCanvasSize = (webp) => {
++    if (webp.length < 25) {
++        return undefined;
++    }
++    const fourCC = webp.toString('ascii', 12, 16);
++    const data = 20;
++    if (fourCC === 'VP8L') {
++        // signature byte, then width-1 and height-1 as 14-bit LE fields
++        if (webp[data] !== 0x2f) {
++            return undefined;
++        }
++        const bits = webp[data + 1] | (webp[data + 2] << 8) | (webp[data + 3] << 16) | (webp[data + 4] << 24);
++        return { width: (bits & 0x3fff) + 1, height: ((bits >>> 14) & 0x3fff) + 1 };
++    }
++    if (fourCC === 'VP8 ') {
++        // 3-byte frame tag, 3-byte start code, then 14-bit width/height
++        if (webp.length < data + 10 || webp[data + 3] !== 0x9d || webp[data + 4] !== 0x01 || webp[data + 5] !== 0x2a) {
++            return undefined;
++        }
++        return {
++            width: webp.readUInt16LE(data + 6) & 0x3fff,
++            height: webp.readUInt16LE(data + 8) & 0x3fff
++        };
++    }
++    return undefined;
++};
++/**
++ * Write the "sound-sha256" EXIF into a WebP sticker.
++ * Replaces any existing EXIF chunk, sets the VP8X EXIF flag (a VP8X
++ * header is synthesised for plain VP8/VP8L files), and rebuilds the
++ * RIFF size. Throws Boom 400 for a non-WebP input or a WebP whose
++ * canvas size cannot be determined when a VP8X header is needed.
++ */
++export const addSoundSha256ToStickerWebP = (webp, soundSha256Hex) => {
++    if (!isWebPBuffer(webp)) {
++        throw new Boom('sound sticker EXIF can only be written into a WebP image', { statusCode: 400 });
++    }
++    if (!/^[0-9a-f]{64}$/i.test(soundSha256Hex)) {
++        throw new Boom('sound-sha256 must be a hex SHA-256 digest', { statusCode: 400 });
++    }
++    const exif = buildSoundSha256Exif(soundSha256Hex.toLowerCase());
++    const chunks = [];
++    let offset = 12;
++    while (offset + 8 <= webp.length) {
++        const fourCC = webp.toString('ascii', offset, offset + 4);
++        const size = webp.readUInt32LE(offset + 4);
++        if (offset + 8 + size > webp.length) {
++            throw new Boom('malformed WebP: chunk overruns the file', { statusCode: 400 });
++        }
++        chunks.push({ fourCC, data: Buffer.from(webp.subarray(offset + 8, offset + 8 + size)) });
++        offset += 8 + size + (size % 2);
++    }
++    const kept = chunks.filter(chunk => chunk.fourCC !== 'EXIF');
++    const vp8x = kept.find(chunk => chunk.fourCC === 'VP8X');
++    if (vp8x) {
++        if (vp8x.data.length < 10) {
++            throw new Boom('malformed WebP: VP8X chunk too short', { statusCode: 400 });
++        }
++        // copy before mutating — the chunk data aliases the caller's buffer
++        vp8x.data = Buffer.from(vp8x.data);
++        vp8x.data[0] = vp8x.data[0] | 0x08; // EXIF flag
++    }
++    else {
++        const size = webpCanvasSize(webp);
++        if (!size || size.width < 1 || size.height < 1) {
++            throw new Boom('cannot determine the WebP canvas size needed to add an EXIF chunk', { statusCode: 400 });
++        }
++        const data = Buffer.alloc(10);
++        data[0] = 0x08; // EXIF flag
++        data.writeUIntLE(size.width - 1, 4, 3);
++        data.writeUIntLE(size.height - 1, 7, 3);
++        kept.unshift({ fourCC: 'VP8X', data });
++    }
++    kept.push({ fourCC: 'EXIF', data: exif });
++    const body = Buffer.concat(kept.flatMap(chunk => {
++        const header = Buffer.alloc(8);
++        header.write(chunk.fourCC, 0, 'ascii');
++        header.writeUInt32LE(chunk.data.length, 4);
++        return chunk.data.length % 2 ? [header, chunk.data, Buffer.alloc(1)] : [header, chunk.data];
++    }));
++    const out = Buffer.alloc(12 + body.length);
++    out.write('RIFF', 0, 'ascii');
++    out.writeUInt32LE(4 + body.length, 4);
++    out.write('WEBP', 8, 'ascii');
++    body.copy(out, 12);
++    return out;
++};
++// Resolve a WAMediaUpload to bytes with a hard cap (Boom 413 past it).
++// The fork has no capped toBuffer, so this is local to the sound-sticker
++// path. The host signal is forwarded when present, else the media-upload
++// timeout budget bounds remote fetches.
++const soundStickerMediaToBuffer = async (media, options, maxBytes) => {
++    const signal = options.options?.signal ?? (typeof options.mediaUploadTimeoutMs === 'number' ? AbortSignal.timeout(options.mediaUploadTimeoutMs) : undefined);
++    const { stream } = await getStream(media, { signal });
++    const chunks = [];
++    let size = 0;
++    for await (const chunk of stream) {
++        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
++        size += buf.length;
++        if (size > maxBytes) {
++            stream.destroy?.();
++            throw new Boom(`content length exceeded ${maxBytes} bytes`, { statusCode: 413 });
++        }
++        chunks.push(buf);
++    }
++    stream.destroy?.();
++    return Buffer.concat(chunks);
++};
+ export const generateWAMessageContent = async (message, options) => {
+     var _a, _b;
+     let m = {};
+@@ -485,6 +631,58 @@
+             }
+         };
+     }
++    else if (hasNonNullishProperty(message, 'stickerAudio')) {
++        // ITACHI-BAILEYS (sound sticker, mechanism ported from AunuBaileys
++        // 2.7.0): an animated sticker carrying a nested audio message
++        // (StickerMessage field 26). The sticker WebP must carry the SHA-256
++        // of the audio in its EXIF ("sound-sha256") — the link the receiving
++        // client uses to pair sticker and sound — so both media are resolved
++        // to bytes first, the hash is computed and injected into the WebP
++        // EXIF, then the two uploads run in parallel, exactly like a plain
++        // sticker + audio send.
++        const sound = message.stickerAudio;
++        if (!sound || typeof sound !== 'object' || !sound.sticker || !sound.audio) {
++            throw new Boom('stickerAudio requires both a sticker and an audio', { statusCode: 400 });
++        }
++        if (typeof sound.seconds !== 'undefined' &&
++            (typeof sound.seconds !== 'number' || !Number.isFinite(sound.seconds) || sound.seconds < 0)) {
++            throw new Boom('stickerAudio.seconds must be a non-negative finite number', { statusCode: 400 });
++        }
++        if (typeof sound.mentions !== 'undefined' &&
++            (!Array.isArray(sound.mentions) || sound.mentions.some(jid => typeof jid !== 'string'))) {
++            throw new Boom('stickerAudio.mentions must be an array of JID strings', { statusCode: 400 });
++        }
++        const stickerBuffer = await soundStickerMediaToBuffer(sound.sticker, options, SOUND_STICKER_MAX_STICKER_BYTES);
++        if (!isWebPBuffer(stickerBuffer)) {
++            throw new Boom('stickerAudio.sticker must be a WebP image (the sound-sha256 EXIF is written into the WebP)', {
++                statusCode: 400
++            });
++        }
++        const audioBuffer = await soundStickerMediaToBuffer(sound.audio, options, SOUND_STICKER_MAX_AUDIO_BYTES);
++        const soundSha256 = sha256(audioBuffer).toString('hex');
++        const stickerWithExif = addSoundSha256ToStickerWebP(stickerBuffer, soundSha256);
++        const [stickerMedia, audioMedia] = await Promise.all([
++            prepareWAMessageMedia({ sticker: stickerWithExif, isAnimated: true }, options),
++            prepareWAMessageMedia({
++                audio: audioBuffer,
++                mimetype: 'audio/ogg; codecs=opus',
++                ...(typeof sound.seconds === 'number' ? { seconds: sound.seconds } : {})
++            }, options)
++        ]);
++        const stickerMessage = stickerMedia.stickerMessage;
++        const audioMessage = audioMedia.audioMessage;
++        if (!stickerMessage || !audioMessage) {
++            throw new Boom('failed to prepare sound sticker media', { statusCode: 500 });
++        }
++        stickerMessage.isAnimated = true;
++        stickerMessage.isLottie = false;
++        stickerMessage.stickerSentTs = Date.now();
++        stickerMessage.audioMessage = audioMessage;
++        if (sound.mentions?.length) {
++            stickerMessage.contextInfo = { ...(stickerMessage.contextInfo || {}), mentionedJid: sound.mentions };
++        }
++        m.stickerMessage = stickerMessage;
++    }
+     else {
+         m = await prepareWAMessageMedia(message, options);
+     }
+diff -ru /tmp/rc14-pristine/lib/Utils/messages.d.ts lib/Utils/messages.d.ts
+--- /tmp/rc14-pristine/lib/Utils/messages.d.ts	1985-10-26 08:15:00.000000000 +0000
++++ lib/Utils/messages.d.ts	2026-11-27 19:00:00.033564856 +0000
+@@ -21,6 +21,8 @@
+ export declare const generateForwardMessageContent: (message: WAMessage, forceForward?: boolean) => proto.IMessage;
+ export declare const hasNonNullishProperty: <K extends PropertyKey>(message: AnyMessageContent, key: K) => message is ExtractByKey<AnyMessageContent, K>;
+ export declare const generateWAMessageContent: (message: AnyMessageContent, options: MessageContentGenerationOptions) => Promise<proto.Message>;
++/** ITACHI-BAILEYS ADDITION — inject a sound-sha256 EXIF chunk into a WebP sticker so WhatsApp plays its audio (see lib/Utils/messages.js). */
++export declare const addSoundSha256ToStickerWebP: (webp: Buffer, soundSha256Hex: string) => Buffer;
+ export declare const generateWAMessageFromContent: (jid: string, message: WAMessageContent, options: MessageGenerationOptionsFromContent) => WAMessage;
+ export declare const generateWAMessage: (jid: string, content: AnyMessageContent, options: MessageGenerationOptions) => Promise<WAMessage>;
+ /** Get the key to access the true type of content */
+diff -ru /tmp/rc14-pristine/lib/Socket/messages-send.js lib/Socket/messages-send.js
+--- /tmp/rc14-pristine/lib/Socket/messages-send.js	1985-10-26 08:15:00.000000000 +0000
++++ lib/Socket/messages-send.js	2026-11-27 18:49:40.378571958 +0000
+@@ -1139,7 +1139,42 @@
+                 }
+                 return fullMsg;
+             }
+-        }
++        },
++        sendSoundSticker: async (jid, content, options = {}) => {
++            // ITACHI-BAILEYS (sound sticker, mechanism ported from AunuBaileys
++            // 2.7.0): thin socket wrapper over a content branch, mirroring
++            // sendMessage. The `stickerAudio` branch of
++            // generateWAMessageContent does the real work (audio SHA-256 ->
++            // WebP EXIF injection, parallel sticker + audio uploads, nested
++            // audioMessage on StickerMessage field 26); this method only
++            // builds, relays and returns the message — fullMsg.key.id is the
++            // sent message id.
++            const userJid = authState.creds.me?.id;
++            if (!userJid) {
++                throw new Boom('Not authenticated');
++            }
++            const fullMsg = await generateWAMessage(jid, { stickerAudio: content }, {
++                logger,
++                userJid,
++                userJidLid: authState.creds.me?.lid,
++                upload: waUploadToServer,
++                mediaCache: config.mediaCache,
++                options: config.options,
++                messageId: generateMessageIDV2(sock.user?.id),
++                ...options
++            });
++            await relayMessage(jid, fullMsg.message, {
++                messageId: fullMsg.key.id,
++                useCachedGroupMetadata: options.useCachedGroupMetadata,
++                statusJidList: options.statusJidList
++            });
++            if (config.emitOwnEvents) {
++                process.nextTick(async () => {
++                    await messageMutex.mutex(() => upsertMessage(fullMsg, 'append'));
++                });
++            }
++            return fullMsg;
++        },
+     };
+ };
+ //# sourceMappingURL=messages-send.js.map
+\ No newline at end of file
+diff -ru /tmp/rc14-pristine/lib/Socket/messages-send.d.ts lib/Socket/messages-send.d.ts
+--- /tmp/rc14-pristine/lib/Socket/messages-send.d.ts	1985-10-26 08:15:00.000000000 +0000
++++ lib/Socket/messages-send.d.ts	2026-11-27 18:59:43.934565040 +0000
+@@ -1,7 +1,7 @@
+ import NodeCache from '@cacheable/node-cache';
+ import { Boom } from '@hapi/boom';
+ import { proto } from '../../WAProto/index.js';
+-import type { AnyMessageContent, MediaConnInfo, MessageReceiptType, MessageRelayOptions, MiscMessageGenerationOptions, SocketConfig, WAMessage, WAMessageKey } from '../Types/index.js';
++import type { AnyMessageContent, MediaConnInfo, MessageReceiptType, MessageRelayOptions, MiscMessageGenerationOptions, SocketConfig, SoundStickerOptions, WAMessage, WAMessageKey } from '../Types/index.js';
+ import { MessageRetryManager } from '../Utils/index.js';
+ import { type BinaryNode, type JidWithDevice } from '../WABinary/index.js';
+ import { USyncQuery } from '../WAUSync/index.js';
+@@ -34,6 +34,8 @@
+     updateMemberLabel: (jid: string, memberLabel: string) => Promise<string>;
+     updateMediaMessage: (message: WAMessage) => Promise<WAMessage>;
+     sendMessage: (jid: string, content: AnyMessageContent, options?: MiscMessageGenerationOptions) => Promise<WAMessage | undefined>;
++    /** ITACHI-BAILEYS ADDITION — send a sound sticker (animated WebP + nested audioMessage); see lib/Socket/messages-send.js. */
++    sendSoundSticker: (jid: string, content: SoundStickerOptions, options?: MiscMessageGenerationOptions) => Promise<WAMessage>;
+     newsletterCreate: (name: string, description?: string) => Promise<import("../Types/index.js").NewsletterMetadata>;
+     newsletterUpdate: (jid: string, updates: import("../Types/index.js").NewsletterUpdate) => Promise<unknown>;
+     newsletterSubscribers: (jid: string) => Promise<{
+@@ -124,6 +126,8 @@
+     updateProfileStatus: (status: string) => Promise<void>;
+     updateProfileName: (name: string) => Promise<void>;
+     updateBlockStatus: (jid: string, action: "block" | "unblock") => Promise<void>;
++    /** CLEAN-BAILEYS ADDITION — report a chat as spam (does not block; see lib/Socket/chats.js). */
++    reportSpam: (jid: string, options?: import("../index.js").ReportSpamOptions) => Promise<import("../index.js").ReportSpamResult>;
+     updateDisableLinkPreviewsPrivacy: (isPreviewsDisabled: boolean) => Promise<void>;
+     updateCallPrivacy: (value: import("../Types/index.js").WAPrivacyCallValue) => Promise<void>;
+     updateMessagesPrivacy: (value: import("../Types/index.js").WAPrivacyMessagesValue) => Promise<void>;
+diff -ru /tmp/rc14-pristine/lib/Socket/business.d.ts lib/Socket/business.d.ts
+--- /tmp/rc14-pristine/lib/Socket/business.d.ts	1985-10-26 08:15:00.000000000 +0000
++++ lib/Socket/business.d.ts	2026-11-27 18:59:49.845586914 +0000
+@@ -52,6 +52,8 @@
+     updateMemberLabel: (jid: string, memberLabel: string) => Promise<string>;
+     updateMediaMessage: (message: import("../index.js").WAMessage) => Promise<import("../index.js").WAMessage>;
+     sendMessage: (jid: string, content: import("../index.js").AnyMessageContent, options?: import("../index.js").MiscMessageGenerationOptions) => Promise<import("../index.js").WAMessage | undefined>;
++    /** ITACHI-BAILEYS ADDITION — send a sound sticker (animated WebP + nested audioMessage); see lib/Socket/messages-send.js. */
++    sendSoundSticker: (jid: string, content: import("../index.js").SoundStickerOptions, options?: import("../index.js").MiscMessageGenerationOptions) => Promise<import("../index.js").WAMessage>;
+     newsletterCreate: (name: string, description?: string) => Promise<import("../index.js").NewsletterMetadata>;
+     newsletterUpdate: (jid: string, updates: import("../index.js").NewsletterUpdate) => Promise<unknown>;
+     newsletterSubscribers: (jid: string) => Promise<{
+@@ -142,6 +144,8 @@
+     updateProfileStatus: (status: string) => Promise<void>;
+     updateProfileName: (name: string) => Promise<void>;
+     updateBlockStatus: (jid: string, action: "block" | "unblock") => Promise<void>;
++    /** CLEAN-BAILEYS ADDITION — report a chat as spam (does not block; see lib/Socket/chats.js). */
++    reportSpam: (jid: string, options?: import("../index.js").ReportSpamOptions) => Promise<import("../index.js").ReportSpamResult>;
+     updateDisableLinkPreviewsPrivacy: (isPreviewsDisabled: boolean) => Promise<void>;
+     updateCallPrivacy: (value: import("../index.js").WAPrivacyCallValue) => Promise<void>;
+     updateMessagesPrivacy: (value: import("../index.js").WAPrivacyMessagesValue) => Promise<void>;
+diff -ru /tmp/rc14-pristine/lib/Socket/chats.d.ts lib/Socket/chats.d.ts
+--- /tmp/rc14-pristine/lib/Socket/chats.d.ts	1985-10-26 08:15:00.000000000 +0000
++++ lib/Socket/chats.d.ts	2026-11-27 18:59:55.680564906 +0000
+@@ -1,11 +1,15 @@
+ import { Boom } from '@hapi/boom';
+ import { proto } from '../../WAProto/index.js';
+-import type { BotListInfo, CacheStore, ChatModification, MessageUpsertType, SocketConfig, WABusinessProfile, WAMediaUpload, WAMessage, WAPatchCreate, WAPresence, WAPrivacyCallValue, WAPrivacyGroupAddValue, WAPrivacyMessagesValue, WAPrivacyOnlineValue, WAPrivacyValue, WAReadReceiptsValue } from '../Types/index.js';
++import type { BotListInfo, CacheStore, ChatModification, MessageUpsertType, MiscMessageGenerationOptions, ReportSpamOptions, ReportSpamResult, SocketConfig, SoundStickerOptions, WABusinessProfile, WAMediaUpload, WAMessage, WAPatchCreate, WAPresence, WAPrivacyCallValue, WAPrivacyGroupAddValue, WAPrivacyMessagesValue, WAPrivacyOnlineValue, WAPrivacyValue, WAReadReceiptsValue } from '../Types/index.js';
+ import type { QuickReplyAction } from '../Types/Bussines.js';
+ import type { LabelActionBody } from '../Types/Label.js';
+ import { type BinaryNode } from '../WABinary/index.js';
+ import { USyncQuery } from '../WAUSync/index.js';
+ export declare const buildProfilePictureQueryContent: (type: "preview" | "image", tcTokenContent?: BinaryNode[]) => BinaryNode[];
++/** CLEAN-BAILEYS ADDITION — builds the content node for a spam-report IQ stanza (see lib/Socket/chats.js). */
++export declare const buildSpamReportNode: (jid: string, flow: string, options?: ReportSpamOptions) => BinaryNode;
++/** CLEAN-BAILEYS ADDITION — testable core of reportSpam (query is injected). */
++export declare const reportSpamWithQuery: (query: (node: BinaryNode, timeoutMs?: number) => Promise<any>, jid: string, options?: ReportSpamOptions) => Promise<ReportSpamResult>;
+ export declare const makeChatsSocket: (config: SocketConfig) => {
+     serverProps: {
+         /** AB prop 10518: gate tctoken on 1:1 messages. Default true (safe: avoids 463). */
+@@ -50,6 +54,10 @@
+     updateProfileStatus: (status: string) => Promise<void>;
+     updateProfileName: (name: string) => Promise<void>;
+     updateBlockStatus: (jid: string, action: "block" | "unblock") => Promise<void>;
++    /** ITACHI-BAILEYS ADDITION — send a sound sticker (animated WebP + nested audioMessage); see lib/Socket/messages-send.js. */
++    sendSoundSticker: (jid: string, content: SoundStickerOptions, options?: MiscMessageGenerationOptions) => Promise<WAMessage>;
++    /** CLEAN-BAILEYS ADDITION — report a chat as spam (does not block; see lib/Socket/chats.js). */
++    reportSpam: (jid: string, options?: ReportSpamOptions) => Promise<ReportSpamResult>;
+     updateDisableLinkPreviewsPrivacy: (isPreviewsDisabled: boolean) => Promise<void>;
+     updateCallPrivacy: (value: WAPrivacyCallValue) => Promise<void>;
+     updateMessagesPrivacy: (value: WAPrivacyMessagesValue) => Promise<void>;
+diff -ru /tmp/rc14-pristine/lib/Socket/communities.d.ts lib/Socket/communities.d.ts
+--- /tmp/rc14-pristine/lib/Socket/communities.d.ts	1985-10-26 08:15:00.000000000 +0000
++++ lib/Socket/communities.d.ts	2026-11-27 18:59:49.844564973 +0000
+@@ -107,6 +107,8 @@
+     updateMemberLabel: (jid: string, memberLabel: string) => Promise<string>;
+     updateMediaMessage: (message: import("../Types/index.js").WAMessage) => Promise<import("../Types/index.js").WAMessage>;
+     sendMessage: (jid: string, content: import("../Types/index.js").AnyMessageContent, options?: import("../Types/index.js").MiscMessageGenerationOptions) => Promise<import("../Types/index.js").WAMessage | undefined>;
++    /** ITACHI-BAILEYS ADDITION — send a sound sticker (animated WebP + nested audioMessage); see lib/Socket/messages-send.js. */
++    sendSoundSticker: (jid: string, content: import("../Types/index.js").SoundStickerOptions, options?: import("../Types/index.js").MiscMessageGenerationOptions) => Promise<import("../Types/index.js").WAMessage>;
+     newsletterCreate: (name: string, description?: string) => Promise<import("../Types/index.js").NewsletterMetadata>;
+     newsletterUpdate: (jid: string, updates: import("../Types/index.js").NewsletterUpdate) => Promise<unknown>;
+     newsletterSubscribers: (jid: string) => Promise<{
+@@ -197,6 +199,8 @@
+     updateProfileStatus: (status: string) => Promise<void>;
+     updateProfileName: (name: string) => Promise<void>;
+     updateBlockStatus: (jid: string, action: "block" | "unblock") => Promise<void>;
++    /** CLEAN-BAILEYS ADDITION — report a chat as spam (does not block; see lib/Socket/chats.js). */
++    reportSpam: (jid: string, options?: import("../index.js").ReportSpamOptions) => Promise<import("../index.js").ReportSpamResult>;
+     updateDisableLinkPreviewsPrivacy: (isPreviewsDisabled: boolean) => Promise<void>;
+     updateCallPrivacy: (value: import("../Types/index.js").WAPrivacyCallValue) => Promise<void>;
+     updateMessagesPrivacy: (value: import("../Types/index.js").WAPrivacyMessagesValue) => Promise<void>;
+diff -ru /tmp/rc14-pristine/lib/Socket/groups.d.ts lib/Socket/groups.d.ts
+--- /tmp/rc14-pristine/lib/Socket/groups.d.ts	1985-10-26 08:15:00.000000000 +0000
++++ lib/Socket/groups.d.ts	2026-11-27 18:59:55.638564906 +0000
+@@ -84,6 +84,10 @@
+     updateProfileStatus: (status: string) => Promise<void>;
+     updateProfileName: (name: string) => Promise<void>;
+     updateBlockStatus: (jid: string, action: "block" | "unblock") => Promise<void>;
++    /** ITACHI-BAILEYS ADDITION — send a sound sticker (animated WebP + nested audioMessage); see lib/Socket/messages-send.js. */
++    sendSoundSticker: (jid: string, content: import("../index.js").SoundStickerOptions, options?: import("../index.js").MiscMessageGenerationOptions) => Promise<import("../index.js").WAMessage>;
++    /** CLEAN-BAILEYS ADDITION — report a chat as spam (does not block; see lib/Socket/chats.js). */
++    reportSpam: (jid: string, options?: import("../index.js").ReportSpamOptions) => Promise<import("../index.js").ReportSpamResult>;
+     updateDisableLinkPreviewsPrivacy: (isPreviewsDisabled: boolean) => Promise<void>;
+     updateCallPrivacy: (value: import("../Types/index.js").WAPrivacyCallValue) => Promise<void>;
+     updateMessagesPrivacy: (value: import("../Types/index.js").WAPrivacyMessagesValue) => Promise<void>;
+diff -ru /tmp/rc14-pristine/lib/Socket/index.d.ts lib/Socket/index.d.ts
+--- /tmp/rc14-pristine/lib/Socket/index.d.ts	1985-10-26 08:15:00.000000000 +0000
++++ lib/Socket/index.d.ts	2026-11-27 18:59:49.855564972 +0000
+@@ -94,6 +94,8 @@
+     updateMemberLabel: (jid: string, memberLabel: string) => Promise<string>;
+     updateMediaMessage: (message: import("../index.js").WAMessage) => Promise<import("../index.js").WAMessage>;
+     sendMessage: (jid: string, content: import("../index.js").AnyMessageContent, options?: import("../index.js").MiscMessageGenerationOptions) => Promise<import("../index.js").WAMessage | undefined>;
++    /** ITACHI-BAILEYS ADDITION — send a sound sticker (animated WebP + nested audioMessage); see lib/Socket/messages-send.js. */
++    sendSoundSticker: (jid: string, content: import("../index.js").SoundStickerOptions, options?: import("../index.js").MiscMessageGenerationOptions) => Promise<import("../index.js").WAMessage>;
+     newsletterCreate: (name: string, description?: string) => Promise<import("../index.js").NewsletterMetadata>;
+     newsletterUpdate: (jid: string, updates: import("../index.js").NewsletterUpdate) => Promise<unknown>;
+     newsletterSubscribers: (jid: string) => Promise<{
+@@ -184,6 +186,8 @@
+     updateProfileStatus: (status: string) => Promise<void>;
+     updateProfileName: (name: string) => Promise<void>;
+     updateBlockStatus: (jid: string, action: "block" | "unblock") => Promise<void>;
++    /** CLEAN-BAILEYS ADDITION — report a chat as spam (does not block; see lib/Socket/chats.js). */
++    reportSpam: (jid: string, options?: import("../index.js").ReportSpamOptions) => Promise<import("../index.js").ReportSpamResult>;
+     updateDisableLinkPreviewsPrivacy: (isPreviewsDisabled: boolean) => Promise<void>;
+     updateCallPrivacy: (value: import("../index.js").WAPrivacyCallValue) => Promise<void>;
+     updateMessagesPrivacy: (value: import("../index.js").WAPrivacyMessagesValue) => Promise<void>;
+diff -ru /tmp/rc14-pristine/lib/Socket/messages-recv.d.ts lib/Socket/messages-recv.d.ts
+--- /tmp/rc14-pristine/lib/Socket/messages-recv.d.ts	1985-10-26 08:15:00.000000000 +0000
++++ lib/Socket/messages-recv.d.ts	2026-11-27 18:59:49.851564972 +0000
+@@ -38,6 +38,8 @@
+     updateMemberLabel: (jid: string, memberLabel: string) => Promise<string>;
+     updateMediaMessage: (message: WAMessage) => Promise<WAMessage>;
+     sendMessage: (jid: string, content: import("../Types/index.js").AnyMessageContent, options?: import("../Types/index.js").MiscMessageGenerationOptions) => Promise<WAMessage | undefined>;
++    /** ITACHI-BAILEYS ADDITION — send a sound sticker (animated WebP + nested audioMessage); see lib/Socket/messages-send.js. */
++    sendSoundSticker: (jid: string, content: import("../Types/index.js").SoundStickerOptions, options?: import("../Types/index.js").MiscMessageGenerationOptions) => Promise<WAMessage>;
+     newsletterCreate: (name: string, description?: string) => Promise<import("../Types/index.js").NewsletterMetadata>;
+     newsletterUpdate: (jid: string, updates: import("../Types/index.js").NewsletterUpdate) => Promise<unknown>;
+     newsletterSubscribers: (jid: string) => Promise<{
+@@ -128,6 +130,8 @@
+     updateProfileStatus: (status: string) => Promise<void>;
+     updateProfileName: (name: string) => Promise<void>;
+     updateBlockStatus: (jid: string, action: "block" | "unblock") => Promise<void>;
++    /** CLEAN-BAILEYS ADDITION — report a chat as spam (does not block; see lib/Socket/chats.js). */
++    reportSpam: (jid: string, options?: import("../index.js").ReportSpamOptions) => Promise<import("../index.js").ReportSpamResult>;
+     updateDisableLinkPreviewsPrivacy: (isPreviewsDisabled: boolean) => Promise<void>;
+     updateCallPrivacy: (value: import("../Types/index.js").WAPrivacyCallValue) => Promise<void>;
+     updateMessagesPrivacy: (value: import("../Types/index.js").WAPrivacyMessagesValue) => Promise<void>;
+diff -ru /tmp/rc14-pristine/lib/Socket/newsletter.d.ts lib/Socket/newsletter.d.ts
+--- /tmp/rc14-pristine/lib/Socket/newsletter.d.ts	1985-10-26 08:15:00.000000000 +0000
++++ lib/Socket/newsletter.d.ts	2026-11-27 18:59:55.639564906 +0000
+@@ -94,6 +94,10 @@
+     updateProfileStatus: (status: string) => Promise<void>;
+     updateProfileName: (name: string) => Promise<void>;
+     updateBlockStatus: (jid: string, action: "block" | "unblock") => Promise<void>;
++    /** ITACHI-BAILEYS ADDITION — send a sound sticker (animated WebP + nested audioMessage); see lib/Socket/messages-send.js. */
++    sendSoundSticker: (jid: string, content: import("../index.js").SoundStickerOptions, options?: import("../index.js").MiscMessageGenerationOptions) => Promise<import("../index.js").WAMessage>;
++    /** CLEAN-BAILEYS ADDITION — report a chat as spam (does not block; see lib/Socket/chats.js). */
++    reportSpam: (jid: string, options?: import("../index.js").ReportSpamOptions) => Promise<import("../index.js").ReportSpamResult>;
+     updateDisableLinkPreviewsPrivacy: (isPreviewsDisabled: boolean) => Promise<void>;
+     updateCallPrivacy: (value: import("../index.js").WAPrivacyCallValue) => Promise<void>;
+     updateMessagesPrivacy: (value: import("../index.js").WAPrivacyMessagesValue) => Promise<void>;
+diff -ru /tmp/rc14-pristine/lib/Types/Message.d.ts lib/Types/Message.d.ts
+--- /tmp/rc14-pristine/lib/Types/Message.d.ts	1985-10-26 08:15:00.000000000 +0000
++++ lib/Types/Message.d.ts	2026-11-27 18:49:54.802571793 +0000
+@@ -115,6 +115,25 @@
+     /** Number of videos expected in the album */
+     expectedVideoCount?: number;
+ };
++/**
++ * Options for sending a sound sticker (the `stickerAudio` content
++ * branch / sendSoundSticker socket method — ITACHI-BAILEYS, mechanism
++ * ported from AunuBaileys 2.7.0). The sticker must be a WebP: the branch
++ * writes the SHA-256 of the audio into the WebP EXIF as "sound-sha256"
++ * (the link the receiving client uses to pair sticker and sound) before
++ * uploading. The audio is uploaded as OGG/Opus and attached to the
++ * sticker message as its nested audioMessage (StickerMessage field 26).
++ */
++export type SoundStickerOptions = {
++    /** The sticker image — must resolve to WebP bytes. */
++    sticker: WAMediaUpload;
++    /** The sound — uploaded with mimetype 'audio/ogg; codecs=opus'. */
++    audio: WAMediaUpload;
++    /** Optionally tell the duration of the audio, in seconds. */
++    seconds?: number;
++    /** JIDs to mention via the sticker's contextInfo. */
++    mentions?: string[];
++};
+ type SharePhoneNumber = {
+     sharePhoneNumber: boolean;
+ };
+@@ -177,6 +196,9 @@
+ } & Mentionable & Contextable & Editable) | ({
+     album: AlbumMessageOptions;
+ } & Contextable & Mentionable) | {
++    /** ITACHI-BAILEYS: send a sound sticker — sticker with a nested audio message */
++    stickerAudio: SoundStickerOptions;
++} | {
+     contacts: {
+         displayName?: string;
+         contacts: proto.Message.IContactMessage[];
+diff -ru /tmp/rc14-pristine/test_soundsticker_proto.mjs test_soundsticker_proto.mjs
+Only in .: test_soundsticker_proto.mjs (new file — 17/17 proto round-trip tests)
+
+---
+## Chat-theme branch (2026-11-28, update after 7e53c987)
+- lib/Socket/messages-send.js: getMediaType() returns 'chat_theme' when
+  message.protocolMessage.type === 34 (CHAT_THEME_SETTING). This is the
+  branch the Rahman Tech theme.js plugin otherwise writes into
+  node_modules at load (and restarts the bot once to load it). With the
+  branch in the fork, the plugin reports 'present' from the first boot —
+  no runtime file write, no restart. Verified by stub smoke test: first
+  .theme call relays type-34 immediately, 0 exits.
+- No .d.ts change (getMediaType is internal).
