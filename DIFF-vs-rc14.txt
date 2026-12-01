@@ -406,9 +406,8 @@ diff -ru /tmp/rc14-pristine/WAProto/index.d.ts WAProto/index.d.ts
              public static create(properties?: proto.Message.IStickerMessage): proto.Message.StickerMessage;
              public static encode(m: proto.Message.IStickerMessage, w?: $protobuf.Writer): $protobuf.Writer;
              public static decode(r: ($protobuf.Reader|Uint8Array), l?: number): proto.Message.StickerMessage;
-diff -ru /tmp/rc14-pristine/lib/Utils/messages.js lib/Utils/messages.js
---- /tmp/rc14-pristine/lib/Utils/messages.js	1985-10-26 08:15:00.000000000 +0000
-+++ lib/Utils/messages.js	2026-11-27 18:49:35.008572020 +0000
+--- /tmp/rc14-pristine/lib/Utils/messages.js	1985-10-26 13:15:00.000000000 +0500
++++ lib/Utils/messages.js	2026-12-02 02:16:58.459364346 +0500
 @@ -8,7 +8,7 @@
  import { isJidGroup, isJidNewsletter, isJidStatusBroadcast, jidNormalizedUser } from '../WABinary/index.js';
  import { sha256 } from './crypto.js';
@@ -418,7 +417,7 @@ diff -ru /tmp/rc14-pristine/lib/Utils/messages.js lib/Utils/messages.js
  import { shouldIncludeReportingToken } from './reporting-utils.js';
  const MIMETYPE_MAP = {
      image: 'image/jpeg',
-@@ -270,6 +270,152 @@
+@@ -270,6 +270,169 @@
  function hasOptionalProperty(obj, key) {
      return typeof obj === 'object' && obj !== null && key in obj && obj[key] !== null;
  }
@@ -442,8 +441,23 @@ diff -ru /tmp/rc14-pristine/lib/Utils/messages.js lib/Utils/messages.js
 +        buffer[10] === 0x42 &&
 +        buffer[11] === 0x50);
 +};
-+const buildSoundSha256Exif = (soundSha256Hex) => {
-+    const payload = Buffer.from(JSON.stringify({ 'sound-sha256': soundSha256Hex }), 'utf-8');
++const buildSoundSha256Exif = (soundSha256Hex, pack = {}) => {
++    const json = { 'sound-sha256': soundSha256Hex };
++    // Sticker pack identity, so the receiving client shows the pack name
++    // and author (the same fields a plain sticker's EXIF carries). Without
++    // these a sound sticker shows no name at all.
++    const hasPack = (typeof pack.packname === 'string' && pack.packname)
++        || (typeof pack.publisher === 'string' && pack.publisher);
++    if (hasPack) {
++        json['sticker-pack-id'] = randomBytes(32).toString('hex');
++        if (typeof pack.packname === 'string' && pack.packname) {
++            json['sticker-pack-name'] = pack.packname;
++        }
++        if (typeof pack.publisher === 'string' && pack.publisher) {
++            json['sticker-pack-publisher'] = pack.publisher;
++        }
++    }
++    const payload = Buffer.from(JSON.stringify(json), 'utf-8');
 +    const exif = Buffer.alloc(26 + payload.length);
 +    exif.write('II', 0, 'ascii');
 +    exif.writeUInt16LE(0x2a, 2);
@@ -490,17 +504,19 @@ diff -ru /tmp/rc14-pristine/lib/Utils/messages.js lib/Utils/messages.js
 + * Write the "sound-sha256" EXIF into a WebP sticker.
 + * Replaces any existing EXIF chunk, sets the VP8X EXIF flag (a VP8X
 + * header is synthesised for plain VP8/VP8L files), and rebuilds the
-+ * RIFF size. Throws Boom 400 for a non-WebP input or a WebP whose
-+ * canvas size cannot be determined when a VP8X header is needed.
++ * RIFF size. `pack` ({ packname, publisher }) is merged into the same
++ * EXIF JSON so the sticker also carries its pack name and author.
++ * Throws Boom 400 for a non-WebP input or a WebP whose canvas size
++ * cannot be determined when a VP8X header is needed.
 + */
-+export const addSoundSha256ToStickerWebP = (webp, soundSha256Hex) => {
++export const addSoundSha256ToStickerWebP = (webp, soundSha256Hex, pack = {}) => {
 +    if (!isWebPBuffer(webp)) {
 +        throw new Boom('sound sticker EXIF can only be written into a WebP image', { statusCode: 400 });
 +    }
 +    if (!/^[0-9a-f]{64}$/i.test(soundSha256Hex)) {
 +        throw new Boom('sound-sha256 must be a hex SHA-256 digest', { statusCode: 400 });
 +    }
-+    const exif = buildSoundSha256Exif(soundSha256Hex.toLowerCase());
++    const exif = buildSoundSha256Exif(soundSha256Hex.toLowerCase(), pack);
 +    const chunks = [];
 +    let offset = 12;
 +    while (offset + 8 <= webp.length) {
@@ -571,7 +587,7 @@ diff -ru /tmp/rc14-pristine/lib/Utils/messages.js lib/Utils/messages.js
  export const generateWAMessageContent = async (message, options) => {
      var _a, _b;
      let m = {};
-@@ -485,6 +631,58 @@
+@@ -485,6 +648,64 @@
              }
          };
      }
@@ -596,6 +612,12 @@ diff -ru /tmp/rc14-pristine/lib/Utils/messages.js lib/Utils/messages.js
 +            (!Array.isArray(sound.mentions) || sound.mentions.some(jid => typeof jid !== 'string'))) {
 +            throw new Boom('stickerAudio.mentions must be an array of JID strings', { statusCode: 400 });
 +        }
++        if (typeof sound.packname !== 'undefined' && typeof sound.packname !== 'string') {
++            throw new Boom('stickerAudio.packname must be a string', { statusCode: 400 });
++        }
++        if (typeof sound.publisher !== 'undefined' && typeof sound.publisher !== 'string') {
++            throw new Boom('stickerAudio.publisher must be a string', { statusCode: 400 });
++        }
 +        const stickerBuffer = await soundStickerMediaToBuffer(sound.sticker, options, SOUND_STICKER_MAX_STICKER_BYTES);
 +        if (!isWebPBuffer(stickerBuffer)) {
 +            throw new Boom('stickerAudio.sticker must be a WebP image (the sound-sha256 EXIF is written into the WebP)', {
@@ -604,7 +626,7 @@ diff -ru /tmp/rc14-pristine/lib/Utils/messages.js lib/Utils/messages.js
 +        }
 +        const audioBuffer = await soundStickerMediaToBuffer(sound.audio, options, SOUND_STICKER_MAX_AUDIO_BYTES);
 +        const soundSha256 = sha256(audioBuffer).toString('hex');
-+        const stickerWithExif = addSoundSha256ToStickerWebP(stickerBuffer, soundSha256);
++        const stickerWithExif = addSoundSha256ToStickerWebP(stickerBuffer, soundSha256, { packname: sound.packname, publisher: sound.publisher });
 +        const [stickerMedia, audioMedia] = await Promise.all([
 +            prepareWAMessageMedia({ sticker: stickerWithExif, isAnimated: true }, options),
 +            prepareWAMessageMedia({
